@@ -1,0 +1,121 @@
+name: CloudOps Continuous Integration
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  IMAGE_TAG: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  testing:
+    name: Application Testing
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Backend Dependencies
+        working-directory: backend
+        run: pip install -r requirements.txt
+
+      - name: Backend Unit Testing
+        working-directory: backend
+        run: python -m unittest discover -s tests -v
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Install Frontend Dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Frontend Linting
+        working-directory: frontend
+        run: npm run lint
+
+      - name: Frontend Build
+        working-directory: frontend
+        run: npm run build
+
+  build-and-push:
+    name: Docker Build, Scan and Push
+    needs: testing
+    runs-on: ubuntu-latest
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+
+      - name: Build Backend Docker Image
+        run: docker build -t cloudops-backend:$IMAGE_TAG ./backend
+
+      - name: Build Frontend Docker Image
+        run: docker build -t cloudops-frontend:$IMAGE_TAG ./frontend
+
+      - name: Scan Backend Image
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: cloudops-backend:${{ env.IMAGE_TAG }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: "HIGH,CRITICAL"
+
+      - name: Scan Frontend Image
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: cloudops-frontend:${{ env.IMAGE_TAG }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: "HIGH,CRITICAL"
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_CI_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: GitHubCI
+
+      - name: Login to Amazon ECR
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          REGISTRY="$ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+
+          echo "ECR_REGISTRY=$REGISTRY" >> "$GITHUB_ENV"
+
+          aws ecr get-login-password --region "$AWS_REGION" |
+            docker login --username AWS --password-stdin "$REGISTRY"
+
+      - name: Push Backend Image
+        run: |
+          docker tag cloudops-backend:$IMAGE_TAG \
+            $ECR_REGISTRY/cloudops-backend:$IMAGE_TAG
+
+          docker push $ECR_REGISTRY/cloudops-backend:$IMAGE_TAG
+
+      - name: Push Frontend Image
+        run: |
+          docker tag cloudops-frontend:$IMAGE_TAG \
+            $ECR_REGISTRY/cloudops-frontend:$IMAGE_TAG
+
+          docker push $ECR_REGISTRY/cloudops-frontend:$IMAGE_TAG
+
+      - name: Display Image Tag
+        run: echo "Image tag - $IMAGE_TAG"

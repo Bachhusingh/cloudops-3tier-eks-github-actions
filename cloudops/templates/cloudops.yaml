@@ -152,3 +152,21 @@ spec:
     - port: {{ .Values.service.frontend.port }}
       targetPort: 80
   type: {{ .Values.service.frontend.type }}
+
+
+          volumeMounts:
+            - name: postgres-storage
+              mountPath: /var/lib/postgresql/data
+
+            - name: database-init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+
+      volumes:
+        - name: postgres-storage
+          emptyDir:
+            sizeLimit: 1Gi
+
+        - name: database-init
+          configMap:
+            name: database-init

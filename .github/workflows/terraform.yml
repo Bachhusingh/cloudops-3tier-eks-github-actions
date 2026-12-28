@@ -2,6 +2,20 @@ name: Terraform Infrastructure Pipeline
 
 on:
   workflow_dispatch:
+    inputs:
+      action:
+        description: Select Terraform operation
+        required: true
+        default: plan
+        type: choice
+        options:
+          - plan
+          - apply
+
+      confirmation:
+        description: Type APPLY to confirm infrastructure creation
+        required: false
+        type: string
 
 permissions:
   id-token: write
@@ -20,9 +34,10 @@ defaults:
     working-directory: terraform/environments/dev
 
 jobs:
-  terraform-plan:
-    name: Terraform Plan
+  terraform:
+    name: Terraform Infrastructure
     runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     steps:
       - name: Checkout Repository
@@ -54,4 +69,25 @@ jobs:
         run: terraform validate
 
       - name: Terraform Plan
-        run: terraform plan -input=false -no-color -lock-timeout=5m
+        run: terraform plan -input=false -no-color -lock-timeout=5m -out=tfplan
+
+      - name: Verify Apply Approval and Plan
+        if: inputs.action == 'apply'
+        env:
+          CONFIRMATION: ${{ inputs.confirmation }}
+        run: |
+          if [[ "$CONFIRMATION" != "APPLY" || "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "Apply requires confirmation and the main branch."
+            exit 1
+          fi
+
+          terraform show -json tfplan | jq -e '
+            [.resource_changes[]
+              | select(.change.actions != ["no-op"])] as $changes
+            | ($changes | length) == 24
+            and all($changes[]; .change.actions == ["create"])
+          '
+
+      - name: Terraform Apply
+        if: inputs.action == 'apply'
+        run: terraform apply -input=false -no-color tfplan

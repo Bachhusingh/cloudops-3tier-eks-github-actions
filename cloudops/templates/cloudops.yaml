@@ -1,4 +1,3 @@
-
 # PostgreSQL Deployment
 apiVersion: apps/v1
 kind: Deployment
@@ -36,10 +35,16 @@ spec:
           volumeMounts:
             - name: postgres-storage
               mountPath: /var/lib/postgresql/data
+            - name: database-init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
       volumes:
         - name: postgres-storage
-          emptyDir: 
+          emptyDir:
             sizeLimit: 1Gi
+        - name: database-init
+          configMap:
+            name: database-init    
 
 ---
 # PostgreSQL Service
@@ -154,19 +159,4 @@ spec:
   type: {{ .Values.service.frontend.type }}
 
 
-          volumeMounts:
-            - name: postgres-storage
-              mountPath: /var/lib/postgresql/data
-
-            - name: database-init
-              mountPath: /docker-entrypoint-initdb.d
-              readOnly: true
-
-      volumes:
-        - name: postgres-storage
-          emptyDir:
-            sizeLimit: 1Gi
-
-        - name: database-init
-          configMap:
-            name: database-init
+  

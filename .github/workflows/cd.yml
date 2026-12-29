@@ -1,0 +1,200 @@
+name: CloudOps Continuous Deployment
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: ECR image tag to deploy
+        required: true
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: cloudops-terraform-dev
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  EKS_CLUSTER_NAME: cloudops-dev-eks
+  NAMESPACE: cloudops
+  IMAGE_TAG: ${{ inputs.image_tag }}
+
+jobs:
+  deploy:
+    name: Deploy to AWS EKS
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Setup Kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: "v1.37.4"
+
+      - name: Verify Helm and Image Tag
+        run: |
+          helm version
+          helm lint ./cloudops
+
+          if [[ ! "$IMAGE_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
+            echo "Invalid image tag"
+            exit 1
+          fi
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_CD_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: GitHubCD
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      - name: Allow GitHub Runner IP Temporarily
+        run: |
+          RUNNER_IP=$(curl -4fsS --retry 3 https://checkip.amazonaws.com | tr -d '[:space:]')
+
+          python3 -c 'import ipaddress,sys; assert ipaddress.IPv4Address(sys.argv[1]).is_global' "$RUNNER_IP"
+
+          CIDR="$RUNNER_IP/32"
+
+          CURRENT=$(aws eks describe-cluster \
+            --name "$EKS_CLUSTER_NAME" \
+            --query 'cluster.resourcesVpcConfig' \
+            --output json)
+
+          echo "$CURRENT" | jq -e '
+            .endpointPrivateAccess == true and
+            .endpointPublicAccess == true and
+            (.publicAccessCidrs | length > 0) and
+            (.publicAccessCidrs | all(. != "0.0.0.0/0" and . != "::/0"))
+          ' >/dev/null
+
+          CIDRS=$(echo "$CURRENT" | jq -c '.publicAccessCidrs')
+
+          if echo "$CIDRS" | jq -e --arg ip "$CIDR" 'index($ip) != null' >/dev/null; then
+            echo "Runner IP already allowed"
+            exit 0
+          fi
+
+          printf '%s' "$CIDR" > "$RUNNER_TEMP/cloudops-added-cidr"
+
+          CONFIG=$(echo "$CIDRS" | jq -c --arg ip "$CIDR" '
+            {publicAccessCidrs: (. + [$ip] | unique)}
+          ')
+
+          UPDATE_ID=$(aws eks update-cluster-config \
+            --name "$EKS_CLUSTER_NAME" \
+            --resources-vpc-config "$CONFIG" \
+            --query 'update.id' \
+            --output text)
+
+          for i in {1..60}; do
+            STATUS=$(aws eks describe-update \
+              --name "$EKS_CLUSTER_NAME" \
+              --update-id "$UPDATE_ID" \
+              --query 'update.status' \
+              --output text)
+
+            case "$STATUS" in
+              Successful) exit 0 ;;
+              Failed|Cancelled) exit 1 ;;
+            esac
+
+            sleep 10
+          done
+
+          exit 1
+
+      - name: Configure EKS Kubeconfig
+        run: |
+          aws eks update-kubeconfig \
+            --name "$EKS_CLUSTER_NAME" \
+            --region "$AWS_REGION"
+
+      - name: Verify Kubernetes Connectivity
+        run: kubectl get pods -n "$NAMESPACE"
+
+      - name: Deploy Application using Helm
+        run: |
+          helm upgrade --install cloudops ./cloudops \
+            --namespace "$NAMESPACE" \
+            --set-string "images.backend.tag=$IMAGE_TAG" \
+            --set-string "images.frontend.tag=$IMAGE_TAG" \
+            --wait \
+            --timeout 10m
+
+      - name: Verify Application Rollout
+        run: |
+          kubectl rollout status deployment/database -n "$NAMESPACE" --timeout=180s
+          kubectl rollout status deployment/backend -n "$NAMESPACE" --timeout=180s
+          kubectl rollout status deployment/frontend -n "$NAMESPACE" --timeout=180s
+
+      - name: Verify Deployed Resources
+        run: |
+          kubectl get pods -n "$NAMESPACE"
+          kubectl get svc -n "$NAMESPACE"
+          helm list -n "$NAMESPACE"
+
+      - name: Remove Temporary Runner IP
+        if: always()
+        run: |
+          FILE="$RUNNER_TEMP/cloudops-added-cidr"
+
+          if [[ ! -f "$FILE" ]]; then
+            echo "No temporary IP to remove"
+            exit 0
+          fi
+
+          CIDR=$(cat "$FILE")
+
+          aws eks wait cluster-active --name "$EKS_CLUSTER_NAME"
+
+          CURRENT=$(aws eks describe-cluster \
+            --name "$EKS_CLUSTER_NAME" \
+            --query 'cluster.resourcesVpcConfig.publicAccessCidrs' \
+            --output json)
+
+          if ! echo "$CURRENT" | jq -e --arg ip "$CIDR" 'index($ip) != null' >/dev/null; then
+            echo "Temporary IP is already removed"
+            exit 0
+          fi
+
+          CONFIG=$(echo "$CURRENT" | jq -ce --arg ip "$CIDR" '
+            map(select(. != $ip))
+            | select(length > 0)
+            | {publicAccessCidrs: .}
+          ')
+
+          UPDATE_ID=$(aws eks update-cluster-config \
+            --name "$EKS_CLUSTER_NAME" \
+            --resources-vpc-config "$CONFIG" \
+            --query 'update.id' \
+            --output text)
+
+          for i in {1..60}; do
+            STATUS=$(aws eks describe-update \
+              --name "$EKS_CLUSTER_NAME" \
+              --update-id "$UPDATE_ID" \
+              --query 'update.status' \
+              --output text)
+
+            case "$STATUS" in
+              Successful) exit 0 ;;
+              Failed|Cancelled) exit 1 ;;
+            esac
+
+            sleep 10
+          done
+
+          exit 1
